@@ -1,0 +1,116 @@
+# Dying Light: findings
+
+Game: Dying Light (Steam build 24076292), Techland Chrome Engine 6, Direct3D 11. Renderer
+`rd3d11_x64_rwdi.dll`, engine `engine_x64_rwdi.dll` (exports ~4000 C++ symbols).
+
+## Capture 1 (0.0.1, 2026-12-03, 3840x2160, RenoDX on, GITC Uplift off)
+
+Everything below is drawn on the immediate context; the chain is identical in all three frames.
+Back buffer 3840x2160 rgba16f (RenoDX's upgrade).
+
+G-buffer (MRT): rgba8 `#5646a`, rgba8 `#5667a`, rgb10a2 `#563e6`, **rg16f `#5651a` = motion
+vectors** (cleared to 0 first), depth **`#5638e` d32s8 (r32g8x24_typeless)**, all 3840x2160.
+First full-screen draw into it: ps464ef335.
+
+Post chain at the end of the frame (all full-screen, 3840x2160 viewport):
+
+| # | pixel shader | reads | writes | what |
+|---|---|---|---|---|
+| 1 | psdfdd12d2 | t0 HDR scene r11g11b10f `#565ca`, t1 exposure 16x16 r32f, t2 bloom 960x540, b0 | `#564c2` rgba16f | compose / tonemap (LDR colour before AA) |
+| 2 | ps551570b8 | t0 `#564c2` | `#564ee` rgba8 + depth-stencil `#5638e` | SMAA edge detection (marks stencil) |
+| 3 | pscc65fd3f | t0 edges, t1 area tex 160x560, t2 search tex 64x16, b0, b2 | `#5667a` rgba8 | SMAA blending weights |
+| 4 | ps2a903a9e | t0 velocity `#5651a`, t1 colour `#564c2`, t2 weights, b0 | `#56496` rgba16f | SMAA neighbourhood blending (velocity in alpha?) |
+| 5 | ps417d6be2 | t0 velocity, t1 current `#56496`, t2 history `#566d2` | `#564c2` | SMAA T2x temporal resolve |
+| 6 | ps0f74c20c | t0 `#56496` | `#566d2` | copy: this frame's unresolved image becomes next frame's history |
+
+After that: colour grading with a 32x32 LUT (ps4cdbd9ae), psf1b258f6, ps62a653ba to the back
+buffer, then the UI (psa935a608 / psf2d5ba75, 4-vertex quads).
+
+cb `#43836` (448 bytes) is b0 of most post passes: a per-frame globals buffer.
+
+Engine variables (registry from DyingLightTweaks): `f_smaa_tx2_on` 1, `f_pp_smaa_tx2_on` 1,
+`f_smaa_jitter_on` 1, `i_smaa_index` 0, `f_fxaa_on` 0, `f_mlaa_on` 0. Engine classes
+`CmdPPFX_SMAAScreenJitter`, `CmdPPFX_SMAAScreenJitterSetup`, string `SMAA_SUBSAMPLE_INDICES`.
+
+## Capture 2 (0.0.1 + DumpShaders, camera moving)
+
+- **Motion vectors**: the temporal resolve ps417d6be2 samples history at `uv - velocity.xy`:
+  velocity = current UV - previous UV (UV units). For DLSS: scale (-width, -height).
+- **View constants** b2 (560 bytes) of the SMAA passes: projection matrix rows at +480:
+  `[1.036, 0, jx, 0] [0, 1.84177, jy, 0] [0, 0, 0, 0.05] [0, 0, -1, 0]` -> **reversed infinite
+  depth, near 0.05**. b2 +224 = (1/w, 1/h, w, h).
+- **Jitter**: jx/jy alternate (+0.000130208, -0.000231481) / (-..., +...) = +-0.5/3840, -+0.5/2160
+  -> SMAA T2x offsets of a quarter pixel, two positions.
+- Jitter source: `CmdPPFX_SMAAScreenJitterSetup` (vtable engine+0x8c11f8, method engine+0x75e070):
+  index = frame & 1, offset = table at **engine+0xa14c90** (.data, writable):
+  `(0.25, -0.25), (-0.25, 0.25)` pixels -> engine vec3 variable `v_smaa_offset` (registry vec3 table
+  +0x170, setter engine+0x769f40) and int `i_smaa_index`. `CmdPPFX_SMAAScreenJitter` (vtable
+  engine+0x8c1250) sets a flag at render-context +0x1049 when `f_smaa_jitter_on`-style checks pass.
+  Plan: write the frame's Halton offset into both table entries every present; read the jitter
+  the frame really used back from the projection (b2 +488 / +504) at the resolve pass.
+
+## How 1.0.0 works
+
+### DLSS / FSR in place of SMAA T2x
+
+- Edge pass ps551570b8: its depth-stencil view is the scene depth (`#5638e`, d32s8), copied to r32f
+  (depth.hlsl) at the resolve.
+- Weights pass pscc65fd3f: the CPU copy of b2 gives the projection, so the jitter the frame really
+  used is read back from P02/P12 (+488 / +504); near plane 0.05, reversed infinite depth; vertical
+  FOV for FSR from P11 (+500).
+- Resolve pass ps417d6be2 is skipped: its t1 (pre-AA colour, rgba16f with RenoDX) goes to DLSS or
+  FSR with the velocity G-buffer target (scale (-w, -h)) and depth, and the result is written where
+  the resolve would have put it. The SMAA edge / weights / blend passes still run (cheap).
+- Jitter: the add-on writes the frame's Halton offset into both entries of the SMAA jitter table
+  (engine+0xa14c90) every present; ceil(8 / scale^2) phases, 16..72.
+- Mip bias log2(scale) for the game's material samplers, swapped in at push_descriptors.
+
+### Render scale
+
+- Screen-sized buffers take their size from the rd3d11 renderer (`*(engine+0xa40220)`, vfunc +0x118
+  width / +0x120 height), read at four engine sites: the buffer allocation loop engine+0x751a4c /
+  0x751a6d and the declare function engine+0x780df2 / 0x780e14. The add-on redirects those four
+  calls (through a slot page near the engine) to return the scaled size, rounded to a multiple of 8.
+  Checked against the engine's timestamp.
+- With a scaled render, the post passes after the resolve (grading ps4cdbd9ae, copy ps0f74c20c,
+  psf1b258f6, ps62a653ba) are redrawn into full-size stand-ins (render target / texture swap, full
+  viewport and scissor, no depth-stencil); the UI then draws at full size.
+- `f_screen_scale_x/y` (IGame::SetScreenScale) is TV overscan only: a dead end.
+
+### Live mode change (rebuild)
+
+- The engine registers device-lost / reset callbacks with rd3d11 (rd3d11 timestamp 1783270942: lost
+  list at 0x78500 / count 0x78508, reset list 0x78520 / 0x78528, run at rd3d11+0x39c05 / +0x39dc1
+  around a swapchain resize). The engine's lost callback (engine+0x736c40) frees the screen buffers
+  (engine+0x752090), its reset callback (engine+0x736e70) allocates them again (engine+0x7518a0).
+  The add-on sets the new scale and runs both lists at present.
+- RenoDX upgrades rgba8_typeless screen targets (usage 0x1cc4) to rgba16f, but only swapchain-sized
+  ones, by index among those, until its list is complete: once, at the first creation. So the
+  add-on records the final formats of the buffers the engine creates before the first present
+  (keyed format, usage, divisor, ordinal: 3 of them) and replays them on every rebuild; and it
+  starts at full size, switching to the saved scale after 120 resolve frames once the game window's
+  client area has the screen size (a start at a scaled size would get no upgrades).
+- The game's own reset (byte +0xa8 of the game object `*(engine+0xa3f3c0)`, run by the game loop
+  engine+0x2309d0 when its window +0x3c8 has focus) goes through rd3d11 SetMode, which recreates the
+  ShadowLib context: crashed in the menu. Not used.
+- Shadow pass: rd3d11 records the engine's commands and runs them later. Command 0x33 (recorded by
+  rd3d11+0x3d3b0, renderer vtable 0x6ff28 slot +0x4b0, from the engine's post-process command
+  engine+0x75c5f0) hands GFSDK ShadowLib two texture wrappers (+0x1c0, +0x1d0 of its data; view at
+  wrapper +0x18, else +0x20). One recorded before a rebuild and run after it carries freed wrappers
+  ([wrapper+0x18] = 0x100000000), and ShadowLib crashed at GFSDK_ShadowLib+0x1215a. The call at
+  rd3d11+0x312e3 (E8 -> 0x3e100) is redirected through the add-on, which skips the command when
+  either view is no longer alive (ReShade's view tracking): one frame without the shadow update.
+
+### FSR bridge
+
+- The bridge's Direct3D 12 device is released as soon as FSR stops being used. ReShade reports
+  that device's objects to add-ons too, so every device and command-list event ignores devices
+  that aren't Direct3D 11: the release reported a destroyed device from inside a draw, and the
+  add-on shut itself down there (0.4.8 crash). A Direct3D 12 device still alive at exit crashed in
+  the NVIDIA driver (0.4.7).
+
+### Seen once, not the add-on
+
+- A crash 8 s after launch at rd3d11+0x43bb3: the main thread walks rd3d11's list of 0x40-byte
+  texture wrappers (rd3d11+0x793a0, appended at 0x42a8f without a lock) while another thread grew
+  and moved it. The game's own race.
