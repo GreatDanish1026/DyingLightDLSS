@@ -603,6 +603,7 @@ void AddLocked(Context& c, std::string line) {
 void OnBindRenderTargets(command_list* cl, uint32_t count, const resource_view* rtvs, resource_view dsv) {
     if (!Game(cl)) return;
     if (rd::t_busy) return;
+    if (rd::IsImmediate(cl)) rd::UpscalerOnRenderTargets(cl, count, rtvs, dsv);
     std::lock_guard<std::mutex> lock(g_ctxMutex);
     Context& c = Ctx(cl);
     c.rtvs.assign(rtvs, rtvs + count);
@@ -747,6 +748,7 @@ bool OnDraw(command_list* cl, uint32_t vertices, uint32_t instances, uint32_t fi
         else Other(cl);
     }
     if (!rd::IsImmediate(cl)) return false;
+    rd::ReflexFirstDraw();
     rd::UpscalerBeforeDraw(cl);
     rd::DrawArgs a;
     a.count = vertices, a.instances = instances, a.first = first, a.firstInstance = firstInstance;
@@ -763,6 +765,7 @@ bool OnDrawIndexed(command_list* cl, uint32_t indices, uint32_t instances, uint3
         else Other(cl);
     }
     if (!rd::IsImmediate(cl)) return false;
+    rd::ReflexFirstDraw();
     rd::UpscalerBeforeDraw(cl);
     rd::DrawArgs a;
     a.indexed = true, a.count = indices, a.instances = instances, a.first = first, a.vertexOffset = vertexOffset;
@@ -916,12 +919,17 @@ void StartCapture() {
     Log("capture started");
 }
 
+void OnFinishPresent(command_queue*, swapchain* sc) {
+    if (sc->get_device()->get_api() == device_api::d3d11) rd::ReflexAfterPresent(reinterpret_cast<void*>(sc->get_device()->get_native()));
+}
+
 bool g_keyWasDown = false;
 bool g_captureHotkey = false;
 std::atomic<uint64_t> g_presents{0};
 
 void OnPresent(command_queue* q, swapchain* sc, const rect*, const rect*, uint32_t, const rect*) {
     ++g_presents;
+    if (sc->get_device()->get_api() == device_api::d3d11) rd::ReflexPresent(reinterpret_cast<void*>(sc->get_device()->get_native()));
     rd::UpscalerPresent();
     if (!g_immediate) {
         g_immediate = q->get_native();
@@ -967,13 +975,16 @@ void OnPresent(command_queue* q, swapchain* sc, const rect*, const rect*, uint32
 void DrawOverlay(effect_runtime*) {
     ImGui::TextUnformatted(RD_PRODUCT " " RD_VERSION);
     rd::UpscalerOverlay();
-    if (!ImGui::CollapsingHeader("Advanced: frame capture", ImGuiTreeNodeFlags_DefaultOpen)) return;
+    rd::ReflexOverlay();
+    ImGui::Spacing();
+    if (!ImGui::CollapsingHeader("Advanced")) return;
+    rd::UpscalerOverlayAdvanced();
+    ImGui::SeparatorText("Frame capture (development)");
     ImGui::BeginDisabled(g_capture.load() != Capture::Idle);
     if (ImGui::Button(g_captureHotkey ? "Capture frame (F10)" : "Capture frame")) StartCapture();
     ImGui::EndDisabled();
     ImGui::SameLine();
     ImGui::TextDisabled("%s", g_capture.load() == Capture::Recording ? "recording..." : g_status.c_str());
-    ImGui::Separator();
     {
         std::lock_guard<std::mutex> lock(g_pipeMutex);
         ImGui::TextDisabled("shaders: %zu vertex, %zu pixel, %zu compute", g_counts[0], g_counts[1], g_counts[2]);
@@ -1094,6 +1105,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
             LoadDumpList();
             reshade::get_config_value(nullptr, RD_PRODUCT, "CaptureHotkey", g_captureHotkey);
             rd::UpscalerInit();
+            rd::ReflexInit();
             reshade::register_event<reshade::addon_event::destroy_device>(&OnDestroyDevice);
             reshade::register_event<reshade::addon_event::init_sampler>(&OnInitSampler);
             reshade::register_event<reshade::addon_event::destroy_sampler>(&OnDestroySampler);
@@ -1125,6 +1137,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
             reshade::register_event<reshade::addon_event::resolve_texture_region>(&OnResolve);
             reshade::register_event<reshade::addon_event::clear_render_target_view>(&OnClearRtv);
             reshade::register_event<reshade::addon_event::present>(&OnPresent);
+            reshade::register_event<reshade::addon_event::finish_present>(&OnFinishPresent);
             reshade::register_overlay(RD_PRODUCT, &DrawOverlay);
             break;
         case DLL_PROCESS_DETACH:

@@ -1,4 +1,4 @@
-# DyingLightDLSS 1.0.1
+# DyingLightDLSS 1.1.0
 
 ReShade add-on for **Dying Light** (the 2015 game, PC, DirectX 11) that replaces the game's
 temporal SMAA (SMAA T2x) with **NVIDIA DLSS** or **AMD FSR 3.1 / FSR 4**, for native anti-aliasing
@@ -19,8 +19,14 @@ or upscaling.
 - **Camera jitter**: SMAA T2x only alternates between two sub-pixel positions. The add-on gives the
   game a Halton sequence instead (more positions at lower render scales), which DLSS and FSR need
   for fine detail.
+- **Effect mask**: fire, smoke, particles, water, rain and heat haze have no motion vectors, so
+  they leave trails. The add-on marks where they were drawn (the scene colour before and after
+  them) and tells DLSS and FSR to trust the current frame there, which shortens the trails.
 - **Sharper textures** when upscaling (mip bias, as NVIDIA recommends), following the mode.
-- **FSR sharpness** slider. DLSS itself no longer sharpens (NVIDIA removed that in DLSS 2.5.1).
+- **Sharpness** sliders for FSR (its own) and DLSS (AMD's RCAS after DLSS, since DLSS no longer
+  sharpens itself); both off by default.
+- **NVIDIA Reflex** (on by default, NVIDIA cards): lower input lag. The driver holds the CPU back
+  so frames don't queue up in front of the GPU; works with DirectX 11.
 - **DLSS model**: Automatic, J, K, L or M.
 - If DLSS or FSR can't run, the game's own SMAA T2x stays on and the overlay says why.
 
@@ -55,13 +61,28 @@ To uninstall, delete those files (and ReShade, if you don't use it otherwise).
 ReShade overlay (Home key), Add-ons tab, **DyingLightDLSS**; saved in `ReShade.ini` under
 `[DyingLightDLSS]`.
 
-- **Enabled** (in place of the game's SMAA), **Upscaler**, status line.
-- **Mode**: DLAA or an upscaling mode; the line below shows the render resolution.
-- **DLSS model** (DLSS) or **FSR sharpness** (FSR).
-- **Texture detail** (on, upscaling modes): the mip bias for sharper textures.
-- **Advanced**: Halton jitter (on; off uses SMAA's two offsets and gives a softer image), jitter
-  direction flips and motion-vector options (not needed so far), colour input, readouts and a
-  frame capture tool for development.
+A status line at the top says what is running. Hover over a setting for a short explanation.
+
+- **Upscaling**
+  - **Enabled**: DLSS or FSR in place of the game's SMAA.
+  - **Upscaler**: Automatic, DLSS or FSR.
+  - **Mode**: DLAA or an upscaling mode; the line below shows the render resolution.
+- **Image**
+  - **DLSS model** (DLSS only).
+  - **Sharpness**: DLSS's or FSR's, 0 (off) by default.
+  - **Texture detail** (on, upscaling modes only): the mip bias for sharper textures.
+  - **Effect mask** (on): shorter trails behind effects.
+- **Latency**
+  - **NVIDIA Reflex**: Off, On (default) or On + Boost (keeps the GPU clocks up).
+- **Advanced** (collapsed):
+  - **Testing**:
+    - **Use the game's exposure** (DLSS, off): DLSS is told the image is already exposed (the game
+      applies its eye adaptation before the upscale) instead of estimating exposure itself.
+    - **Show the effect mask**: red where effects were drawn.
+    - **Halton jitter** (on; off uses SMAA's two offsets and gives a softer image).
+    - Jitter direction flips, motion-vector and colour-input options (not needed so far).
+  - **Status**: readouts.
+  - **Frame capture** (development).
 
 ## Notes
 
@@ -77,6 +98,7 @@ ReShade overlay (Home key), Add-ons tab, **DyingLightDLSS**; saved in `ReShade.i
   command the game recorded before the rebuild would otherwise use freed buffers.
 - If the NVIDIA app's DLSS override (model preset) is set, the driver uses that model whatever the
   DLSS model setting here says.
+- Reflex: use it or the NVIDIA Control Panel's Low Latency Mode, not both.
 - Not supported: frame generation (the game renders with DirectX 11 only).
 - `DyingLightDLSS.log` next to the game's exe records what the add-on found and did.
 - Upscaling patches the game's engine, so it is tied to the game build it was made for (Steam
@@ -97,6 +119,12 @@ MIT (LICENSE). Third-party licences in `DyingLightDLSS-licenses` and THIRD_PARTY
 
 ## Changes
 
+- **1.1.0**:
+  - Effect mask: shorter trails behind fire, smoke, particles, water and rain with DLSS and FSR
+    (on by default, setting `EffectMask`).
+  - NVIDIA Reflex, on by default (setting `Reflex`: 0 off, 1 on, 2 on + boost).
+  - DLSS sharpness slider (`DlssSharpness`, 0 by default).
+  - Use the game's exposure for DLSS (`GameExposure`, off by default).
 - **1.0.1**: Fixed blinking sun shadows (and lit areas) with the Halton jitter on. The add-on
   changed the jitter at any moment, so parts of a frame could get one position and the rest the
   next; it now writes only the jitter of the frame the game will draw next, as the game's own

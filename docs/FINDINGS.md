@@ -136,6 +136,42 @@ Engine variables (registry from DyingLightTweaks): `f_smaa_tx2_on` 1, `f_pp_smaa
   while Halton is on, moves the window by -j*(size)/2 instead, so the corners carry the jitter; the
   projection comes out the same.
 
+## 1.1.0: effect mask
+
+- Method from RE7DLSS-DX11: a copy of the scene colour before the effects, compared with the
+  finished colour; where they differ (relative change, threshold 0.05, gain 4) an r8 mask goes to
+  DLSS `pInBiasCurrentColorMask` and to FSR as the reactive mask.
+- Copy point: render_loop's `SetRenderTargetsView("_Z1_RG11B10F_A__L8_B")` after fog, sky and
+  clouds = the first 2-RTV bind {scene colour 1_RG11B10F_A (r11g11b10f), 1_L8_B (r8unorm), same
+  size} straight after a 1-RTV bind of the same colour with depth. After it: heat haze, water,
+  transparents, refraction, rain. Found every frame in testing, at DLAA and after a live switch
+  to 0.5 scale.
+- Mask made at the compose pass psdfdd12d2 (t0 = finished scene colour), before DLSS/FSR runs.
+- The DoF composite psfcca8878 also writes into the colour after the transparents, so out-of-focus
+  areas in cutscenes can be marked too (accepted).
+- Tested: red covers effects and not geometry; trails behind effects are shorter with it on.
+
+## 1.1.0: sharpening, Reflex, exposure
+
+- DLSS sharpness: rcas.hlsl on DLSS's output (copied first, sharpened back into it), before the
+  effect-mask view and the copy into the game's target. Default 0 (user's choice).
+- Reflex through NVAPI without the SDK: nvapi64.dll `nvapi_QueryInterface` with the ids from
+  NVIDIA/nvapi `nvapi_interface.h`: Initialize 0x0150e828, D3D_SetSleepMode 0xac1ca9e0,
+  D3D_Sleep 0x852cd1d2, D3D_SetLatencyMarker 0xd9984c05, D3D_GetLatency 0x1a587f9c. (A wrong
+  SetSleepMode id made the lookup return null on the first try.) On the game's native D3D11
+  device: SetSleepMode when the mode changes; at ReShade's `present` the submit-end/present-start
+  markers, at `finish_present` present-end, then Sleep and simulation start; simulation end and
+  submit start at the frame's first draw on the immediate context. No hook in the game's own
+  simulation, so the wait sits on the presenting thread. Felt more responsive in testing; default
+  On. Struct layouts from nvapi.h (pack 8); the size is in the version, so a wrong size is refused:
+  NV_LATENCY_MARKER_PARAMS_V1 is 88 bytes (an NvU64 rsvd0 after markerType). Built at 80 bytes
+  first, every marker was refused and GetLatency returned an all-zero report (it zeroes everything
+  when too few frames are valid); Reflex's wait still worked.
+- Exposure: the compose pass psdfdd12d2 reads t1 = the 16x16 r32f adapted luminance (written by
+  ps977c9e29 from the current and last frame's luminance, read by the bloom passes too), so the
+  image DLSS gets is already exposed. "Use the game's exposure" passes a 1x1 r32f of 1.0 instead of
+  DLSS's auto-exposure. Default off (user's choice).
+
 ### Seen once, not the add-on
 
 - A crash 8 s after launch at rd3d11+0x43bb3: the main thread walks rd3d11's list of 0x40-byte

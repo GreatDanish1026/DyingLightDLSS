@@ -76,11 +76,22 @@ void UpscalerOnViewports(reshade::api::command_list* cl, uint32_t first, uint32_
 void UpscalerOnFinish(reshade::api::command_list* context, uint64_t list);   // FinishCommandList
 void UpscalerOnExecute(reshade::api::command_list* context, uint64_t list);  // ExecuteCommandList
 void UpscalerPresent();
+// Render-target binds on the immediate context (the effect mask's "before" copy).
+void UpscalerOnRenderTargets(reshade::api::command_list* cl, uint32_t count, const reshade::api::resource_view* rtvs,
+                             reshade::api::resource_view dsv);
 // Screen buffer formats other add-ons change at creation, replayed when the add-on rebuilds them.
 bool UpscalerOnCreateResource(reshade::api::resource_desc& desc);
 void UpscalerOnInitResource(const reshade::api::resource_desc& desc, reshade::api::resource r);
 void UpscalerOnDestroyResource(reshade::api::resource r);
 bool UpscalerOnCreateView(reshade::api::resource r, reshade::api::resource_view_desc& desc);
-void UpscalerOverlay();
+void UpscalerOverlay();          // main settings (Upscaling, Image)
+void UpscalerOverlayAdvanced();  // testing switches and readouts, inside Advanced
+
+// reflex.cpp: NVIDIA Reflex on the game's D3D11 device (native ID3D11Device*), ini Reflex 0/1/2.
+void ReflexInit();
+void ReflexPresent(void* device);       // present event (before)
+void ReflexAfterPresent(void* device);  // finish_present: Reflex's wait, next frame starts
+void ReflexFirstDraw();                 // first draw of the frame on the immediate context
+void ReflexOverlay();
 
 }  // namespace rd

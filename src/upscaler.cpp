@@ -12,8 +12,8 @@
 // resolve draw is skipped. The SMAA passes still run (their results are simply not used).
 //
 // Jitter: SMAA T2x alternates two quarter-pixel offsets from a table in engine_x64_rwdi.dll
-// (engine+0xa14c90, .data). Every present the add-on writes the next Halton offset into both table
-// entries, so whichever entry the engine picks, the next frame uses it. DLSS gets the jitter the
+// (engine+0xa14c90, .data), entry [frame & 1]. Once per engine frame the add-on writes the next
+// Halton offset into the entry the next frame will use (see WriteTable). DLSS gets the jitter the
 // frame really used, read from the projection in b2 (+488 = P[0][2], +504 = P[1][2]) at the weights
 // pass: the scene moves by (-P02 * w / 2, +P12 * h / 2) pixels (right-handed projection, w = -z).
 
@@ -29,6 +29,9 @@
 
 #include "copy_cs.h"
 #include "depth_cs.h"
+#include "effmask_cs.h"  // kEffMaskCs: effmask.hlsl (effect mask from the colour before the effects)
+#include "effview_cs.h"  // kEffViewCs: effview.hlsl (the mask in red, testing)
+#include "rcas_cs.h"     // kRcasCs: rcas.hlsl (sharpening after DLSS)
 
 #include <algorithm>
 #include <atomic>
@@ -49,6 +52,7 @@ using namespace reshade::api;
 constexpr uint32_t kEdgePs = 0x551570b8;
 constexpr uint32_t kWeightsPs = 0xcc65fd3f;
 constexpr uint32_t kResolvePs = 0x417d6be2;
+constexpr uint32_t kComposePs = 0xdfdd12d2;  // t0 = the scene colour after the effects
 
 // ---------------------------------------------------------------- settings (ReShade.ini [DyingLightDLSS])
 
@@ -62,6 +66,9 @@ struct Settings {
     bool textureDetail = true;  // mip bias log2(render scale) when upscaling
     int upscaler = 0;           // 0 Automatic (DLSS where it runs, else FSR), 1 DLSS, 2 FSR
     float fsrSharpness = 0.0f;  // FSR's own sharpening (RCAS), 0..1
+    bool gameExposure = false;   // DLSS gets exposure 1.0 (the game's compose pass already exposed the image)
+    float dlssSharpness = 0.0f;  // the add-on's RCAS after DLSS, 0..1 (DLSS no longer sharpens)
+    bool effectMask = true;     // DLSS/FSR get the add-on's effect mask (particles, transparent effects)
 } g_cfg;
 
 void LoadSettings() {
@@ -75,6 +82,10 @@ void LoadSettings() {
     reshade::get_config_value(nullptr, RD_PRODUCT, "TextureDetail", g_cfg.textureDetail);
     reshade::get_config_value(nullptr, RD_PRODUCT, "Upscaler", g_cfg.upscaler);
     reshade::get_config_value(nullptr, RD_PRODUCT, "FsrSharpness", g_cfg.fsrSharpness);
+    reshade::get_config_value(nullptr, RD_PRODUCT, "EffectMask", g_cfg.effectMask);
+    reshade::get_config_value(nullptr, RD_PRODUCT, "DlssSharpness", g_cfg.dlssSharpness);
+    reshade::get_config_value(nullptr, RD_PRODUCT, "GameExposure", g_cfg.gameExposure);
+    if (!(g_cfg.dlssSharpness >= 0.0f && g_cfg.dlssSharpness <= 1.0f)) g_cfg.dlssSharpness = 0.0f;
     if (g_cfg.upscaler < 0 || g_cfg.upscaler > 2) g_cfg.upscaler = 0;
     if (!(g_cfg.fsrSharpness >= 0.0f && g_cfg.fsrSharpness <= 1.0f)) g_cfg.fsrSharpness = 0.0f;
     if (g_cfg.model != dlss::kPresetAuto && (g_cfg.model < 10 || g_cfg.model > 13)) g_cfg.model = dlss::kPresetAuto;
@@ -92,6 +103,9 @@ void SaveSettings() {
     reshade::set_config_value(nullptr, RD_PRODUCT, "TextureDetail", g_cfg.textureDetail);
     reshade::set_config_value(nullptr, RD_PRODUCT, "Upscaler", g_cfg.upscaler);
     reshade::set_config_value(nullptr, RD_PRODUCT, "FsrSharpness", g_cfg.fsrSharpness);
+    reshade::set_config_value(nullptr, RD_PRODUCT, "EffectMask", g_cfg.effectMask);
+    reshade::set_config_value(nullptr, RD_PRODUCT, "DlssSharpness", g_cfg.dlssSharpness);
+    reshade::set_config_value(nullptr, RD_PRODUCT, "GameExposure", g_cfg.gameExposure);
 }
 
 // ---------------------------------------------------------------- engine jitter table
@@ -669,14 +683,23 @@ struct Gpu {
     ID3D11Buffer* sizeCb = nullptr;
     Tex depth, output, fsrOut;
     Tex graded;  // upscaling: the 4K stand-in for the game's second post texture (see OnPost)
+    // 1x1 r32f holding 1.0: DLSS's exposure when the game's is used. The compose pass (psdfdd12d2)
+    // already scales the scene by the game's eye adaptation (t1 = the 16x16 adapted luminance), so
+    // DLSS's input is exposed: its own auto-exposure only guesses that again.
+    ID3D11Texture2D* exposureOne = nullptr;
     ID3D11Resource* depthSrc = nullptr;  // the game's depth texture the view below reads (not owned)
     ID3D11ShaderResourceView* depthSrv = nullptr;
 } g_gpu;
 
+void ReleaseEff();
+void ReleaseSharpen();
 void ReleaseGpu() {
+    ReleaseEff();
+    ReleaseSharpen();
     g_gpu.depth.Release(), g_gpu.output.Release(), g_gpu.graded.Release(), g_gpu.fsrOut.Release();
     SafeRelease(g_gpu.copyCs), SafeRelease(g_gpu.sizeCb);
     SafeRelease(g_gpu.depthSrv);
+    SafeRelease(g_gpu.exposureOne);
     g_gpu.depthSrc = nullptr;
     SafeRelease(g_gpu.depthCs), SafeRelease(g_gpu.state);
     g_gpu.device = nullptr;
@@ -702,6 +725,14 @@ bool InitGpu(ID3D11Device* device, std::string& error) {
         FAILED(device->CreateComputeShader(kCopyCs, sizeof(kCopyCs), nullptr, &g_gpu.copyCs))) {
         error = "couldn't create the add-on's shaders";
         return false;
+    }
+    {
+        D3D11_TEXTURE2D_DESC e = {};
+        e.Width = e.Height = 1, e.MipLevels = e.ArraySize = 1, e.Format = DXGI_FORMAT_R32_FLOAT;
+        e.SampleDesc.Count = 1, e.Usage = D3D11_USAGE_IMMUTABLE, e.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        const float one = 1.0f;
+        const D3D11_SUBRESOURCE_DATA data = {&one, 4, 4};
+        device->CreateTexture2D(&e, &data, &g_gpu.exposureOne);  // null: DLSS's auto-exposure stays
     }
     D3D11_BUFFER_DESC b = {};
     b.ByteWidth = 16, b.Usage = D3D11_USAGE_DEFAULT, b.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
@@ -789,6 +820,152 @@ float g_tanHalfFovY = 0.6f;  // 1 / P[1][1], from the projection at the weights 
 bool g_reset = true;
 std::string g_error;
 
+// ---------------------------------------------------------------- effect mask (made by the add-on)
+//
+// SMAA T2x has no effect mask. render_loop.ppfx binds "_Z1_RG11B10F_A__L8_B" (the scene colour
+// 1_RG11B10F_A and 1_L8_B, depth read-only) right after the fog, sky and clouds ("scene buffer is now
+// available"); after it the game draws heat haze, water, transparent effects (particles, fire, smoke),
+// refraction and rain drops into the colour, none of them with motion vectors. The colour is copied
+// at that bind: the frame's first bind of those two targets that comes right after a bind of the
+// colour alone with depth (the same pair is bound earlier, in the lighting, after a three-target
+// bind). At the compose pass (t0 = the finished scene colour) effmask.hlsl compares the copy with it
+// and writes how much the effects changed each pixel (r8) for DLSS (bias current colour) and FSR
+// (reactive mask). As RE7DLSS-DX11's effect mask.
+Tex g_effBefore, g_effMask;
+ID3D11ComputeShader* g_effCs = nullptr;
+ID3D11ComputeShader* g_effViewCs = nullptr;
+ID3D11Buffer* g_effCb = nullptr;
+bool g_effFailed = false;
+bool g_effView = false;              // Advanced: the mask in red instead of the picture (not saved)
+uint64_t g_presents = 0;             // presents so far: the frame number for the mask
+uint64_t g_effSnapped = ~0ull;       // g_presents when the colour was copied
+uint64_t g_effMade = ~0ull;          // g_presents when the mask was made
+uint64_t g_effPrevColor = 0;         // the last bind's colour when it was the colour alone with depth
+uint64_t g_effFrames = 0, g_effMissed = 0;  // frames with / without a mask (overlay readout)
+constexpr float kEffThreshold = 0.05f, kEffGain = 4.0f;  // relative change 5% -> 0, 30% -> 1
+
+void ReleaseEff() {
+    g_effBefore.Release(), g_effMask.Release();
+    SafeRelease(g_effCs), SafeRelease(g_effViewCs), SafeRelease(g_effCb);
+    g_effFailed = false;
+}
+
+bool EffShaders() {
+    if (g_effCs) return true;
+    if (g_effFailed || !g_gpu.device) return false;
+    g_gpu.device->CreateComputeShader(kEffMaskCs, sizeof(kEffMaskCs), nullptr, &g_effCs);
+    g_gpu.device->CreateComputeShader(kEffViewCs, sizeof(kEffViewCs), nullptr, &g_effViewCs);
+    D3D11_BUFFER_DESC b = {32, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    g_gpu.device->CreateBuffer(&b, nullptr, &g_effCb);
+    if (!g_effCs || !g_effViewCs || !g_effCb) {
+        g_effFailed = true;
+        Log("couldn't create the effect mask shaders: no effect mask");
+        return false;
+    }
+    return true;
+}
+
+// One compute dispatch in a clean pipeline state (the game's bindings are swapped back after).
+void EffDispatch(ID3D11DeviceContext* context, ID3D11ComputeShader* cs, const void* params, UINT srvCount,
+                 ID3D11ShaderResourceView* const* srvs, ID3D11UnorderedAccessView* uav, UINT w, UINT h,
+                 ID3D11Buffer* cb = nullptr) {
+    if (!cb) cb = g_effCb;
+    ID3D11DeviceContext1* ctx1 = nullptr;
+    if (FAILED(context->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(&ctx1)))) return;
+    ID3DDeviceContextState* gameState = nullptr;
+    ctx1->SwapDeviceContextState(g_gpu.state, &gameState);
+    ctx1->UpdateSubresource(cb, 0, nullptr, params, 0, 0);
+    ctx1->CSSetShader(cs, nullptr, 0);
+    ctx1->CSSetConstantBuffers(0, 1, &cb);
+    ctx1->CSSetShaderResources(0, srvCount, srvs);
+    ctx1->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+    ctx1->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
+    ID3D11ShaderResourceView* nullSrvs[2] = {};
+    ID3D11UnorderedAccessView* nullUav = nullptr;
+    ctx1->CSSetShaderResources(0, 2, nullSrvs);
+    ctx1->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+    ctx1->SwapDeviceContextState(gameState, nullptr);
+    if (gameState) gameState->Release();
+    ctx1->Release();
+}
+
+// At the compose pass: the mask from the copy and the colour the pass reads (its t0 view).
+void EffMake(command_list* cl, resource_view after) {
+    if (!g_cfg.enabled || !g_cfg.effectMask || !after.handle || !g_gpu.device) return;
+    if (g_effSnapped != g_presents) {
+        ++g_effMissed;
+        static int logged = 0;
+        if (logged < 3 && ++logged) Log("effect mask: the colour before the effects wasn't copied this frame: no mask");
+        return;
+    }
+    const UINT w = g_effBefore.w, h = g_effBefore.h;
+    const D3D11_TEXTURE2D_DESC d = DescOf(reinterpret_cast<ID3D11Resource*>(ViewResource(after).handle));
+    std::string error;
+    if (d.Width != w || d.Height != h || !EffShaders() ||
+        !Ensure(g_effMask, w, h, DXGI_FORMAT_R8_UNORM, error, "effect mask", true))
+        return;
+    struct {
+        float threshold, gain;
+        uint32_t w, h, pad[4];
+    } p = {kEffThreshold, kEffGain, w, h, {}};
+    ID3D11ShaderResourceView* srvs[2] = {g_effBefore.srv, reinterpret_cast<ID3D11ShaderResourceView*>(after.handle)};
+    EffDispatch(reinterpret_cast<ID3D11DeviceContext*>(cl->get_native()), g_effCs, &p, 2, srvs, g_effMask.uav, w, h);
+    g_effMade = g_presents;
+    ++g_effFrames;
+    static bool logged = false;
+    if (!logged) logged = true, Log("effect mask: made from the scene colour before and after the effects (%ux%u)", w, h);
+}
+
+// This frame's mask for a render size of w x h, or null.
+ID3D11Resource* EffMask(UINT w, UINT h) {
+    return g_cfg.effectMask && g_effMade == g_presents && g_effMask.w == w && g_effMask.h == h ? g_effMask.tex : nullptr;
+}
+
+// Testing: the mask in red over the upscaler's output.
+void EffShow(ID3D11DeviceContext* context, Tex& out, UINT renderW, UINT renderH) {
+    if (!g_effView || !g_effViewCs || !out.uav || !g_effMask.srv) return;
+    const float p[8] = {static_cast<float>(out.w), static_cast<float>(out.h), static_cast<float>(renderW) / out.w,
+                        static_cast<float>(renderH) / out.h};
+    EffDispatch(context, g_effViewCs, p, 1, &g_effMask.srv, out.uav, out.w, out.h);
+}
+
+// ---------------------------------------------------------------- sharpening after DLSS
+//
+// DLSS stopped sharpening in 2.5.1. rcas.hlsl (AMD's RCAS, as FSR's own sharpening and RE2DLSS-DX11's)
+// runs on DLSS's output: the output is copied, then sharpened from the copy back into it.
+Tex g_sharpSrc;
+ID3D11ComputeShader* g_rcasCs = nullptr;
+ID3D11Buffer* g_rcasCb = nullptr;
+bool g_rcasFailed = false;
+
+void ReleaseSharpen() {
+    g_sharpSrc.Release();
+    SafeRelease(g_rcasCs), SafeRelease(g_rcasCb);
+    g_rcasFailed = false;
+}
+
+void Sharpen(ID3D11DeviceContext* context, Tex& out, float sharpness) {
+    if (sharpness <= 0.0f || !out.uav || g_rcasFailed || !g_gpu.device) return;
+    if (!g_rcasCs) {
+        g_gpu.device->CreateComputeShader(kRcasCs, sizeof(kRcasCs), nullptr, &g_rcasCs);
+        D3D11_BUFFER_DESC b = {32, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+        g_gpu.device->CreateBuffer(&b, nullptr, &g_rcasCb);
+        if (!g_rcasCs || !g_rcasCb) {
+            g_rcasFailed = true;
+            Log("couldn't create the sharpening shader: no DLSS sharpening");
+            return;
+        }
+    }
+    std::string error;
+    if (!Ensure(g_sharpSrc, out.w, out.h, out.format, error, "sharpening source", true)) return;
+    context->CopyResource(g_sharpSrc.tex, out.tex);
+    struct {
+        float sharpness, pad[3];
+        uint32_t w, h, pad2[2];
+    } p = {sharpness, {}, out.w, out.h, {}};
+    EffDispatch(context, g_rcasCs, &p, 1, &g_sharpSrc.srv, out.uav, out.w, out.h, g_rcasCb);
+}
+
 // Upscaling, this frame: after DLSS wrote its 4K output, the passes that render into or read the
 // game's two render-resolution post textures (colour C = the resolve's target, G = the resolve's t1)
 // run on 4K stand-ins instead: output (for C) and graded (for G). A stand-in is read only once
@@ -852,8 +1029,8 @@ Tech PickTech(ID3D11Device* device, std::string& error) {
 
 // FSR through the Direct3D 12 bridge: depth (already reversed r32f) into its shared texture, its
 // rgba16f result into g_gpu.output (directly, or through the copy shader for another format).
-bool RunFsr(ID3D11DeviceContext* context, ID3D11Resource* color, bool hdr, ID3D11Resource* motion, UINT w, UINT h,
-            UINT outW, UINT outH, std::string& error) {
+bool RunFsr(ID3D11DeviceContext* context, ID3D11Resource* color, bool hdr, ID3D11Resource* motion,
+            ID3D11Resource* reactive, UINT w, UINT h, UINT outW, UINT outH, std::string& error) {
     ID3D11RenderTargetView* depthRtv = bridge::DepthTarget(w, h, error);
     if (!depthRtv) return false;
     ID3D11Resource* depthRes = nullptr;
@@ -867,6 +1044,7 @@ bool RunFsr(ID3D11DeviceContext* context, ID3D11Resource* color, bool hdr, ID3D1
     bi.color = color;
     bi.hdr = hdr;
     bi.motion = motion;
+    bi.reactive = reactive;
     bi.output = direct ? g_gpu.output.tex : g_gpu.fsrOut.tex;
     bi.renderWidth = w, bi.renderHeight = h;
     bi.outputWidth = outW, bi.outputHeight = outH;
@@ -979,8 +1157,10 @@ bool OnResolve(command_list* cl, const PassState& ps) {
             error = "Direct3D 11.1 device context not available";
         }
     }
+    ID3D11Resource* const effMask = EffMask(w, h);  // the add-on's effect mask, when made this frame
     if (ok && tech == Tech::Fsr) {
-        ok = RunFsr(context, target, hdr, motion, w, h, outW, outH, error);
+        ok = RunFsr(context, target, hdr, motion, effMask, w, h, outW, outH, error);
+        if (ok && effMask) EffShow(context, g_gpu.output, w, h);
         if (ok && !upscale) context->CopyResource(target, g_gpu.output.tex);
     } else if (ok) {
         dlss::Inputs in;
@@ -999,7 +1179,11 @@ bool OnResolve(command_list* cl, const PassState& ps) {
         in.mvJittered = g_cfg.mvJittered;
         in.reset = g_reset;
         in.preset = g_cfg.model;
+        in.biasMask = effMask;
+        in.exposure = g_cfg.gameExposure ? g_gpu.exposureOne : nullptr;
         ok = dlss::Evaluate(context, in, error);
+        if (ok) Sharpen(context, g_gpu.output, g_cfg.dlssSharpness);
+        if (ok && effMask) EffShow(context, g_gpu.output, w, h);
         if (ok && !upscale) context->CopyResource(target, g_gpu.output.tex);
     }
     t_busy = false;
@@ -1248,6 +1432,13 @@ void UpscalerOnExecute(command_list*, uint64_t) {}
 bool UpscalerOnDraw(command_list* cl, const DrawArgs& a) {
     PassState ps;
     if (!GetPassState(cl, &ps)) return false;
+    if (ps.ps == kComposePs) {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        t_busy = true;
+        EffMake(cl, ps.psSrv[0]);
+        t_busy = false;
+        return false;
+    }
     if (ps.ps != kEdgePs && ps.ps != kWeightsPs && ps.ps != kResolvePs) {
         if (!g_post.active) return false;
         std::lock_guard<std::mutex> lock(g_mutex);
@@ -1269,6 +1460,41 @@ bool UpscalerOnDraw(command_list* cl, const DrawArgs& a) {
     return skipped;
 }
 
+// The effect mask's "before" copy (see "effect mask").
+void UpscalerOnRenderTargets(command_list* cl, uint32_t count, const resource_view* rtvs, resource_view dsv) {
+    if (!g_cfg.enabled || !g_cfg.effectMask) return;
+    uint32_t n = 0;  // render targets bound (leading non-null views)
+    while (n < count && rtvs[n].handle) ++n;
+    for (uint32_t i = n; i < count; ++i)
+        if (rtvs[i].handle) return;  // gaps: not one of the binds looked for
+    device* dev = cl->get_device();
+    if (n == 1 && dsv.handle) {
+        g_effPrevColor = dev->get_resource_from_view(rtvs[0]).handle;
+        return;
+    }
+    const uint64_t prev = g_effPrevColor;
+    g_effPrevColor = 0;
+    if (n != 2 || !prev || g_effSnapped == g_presents) return;
+    const resource color = dev->get_resource_from_view(rtvs[0]), mask = dev->get_resource_from_view(rtvs[1]);
+    if (color.handle != prev || !mask.handle) return;
+    const resource_desc cd = dev->get_resource_desc(color), md = dev->get_resource_desc(mask);
+    if (cd.type != resource_type::texture_2d || cd.texture.format != format::r11g11b10_float ||
+        md.texture.format != format::r8_unorm || md.texture.width != cd.texture.width ||
+        md.texture.height != cd.texture.height)
+        return;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_gpu.device || reinterpret_cast<ID3D11Device*>(dev->get_native()) != g_gpu.device) return;
+    std::string error;
+    if (!Ensure(g_effBefore, cd.texture.width, cd.texture.height, DXGI_FORMAT_R11G11B10_FLOAT, error,
+                "scene colour before the effects", true))
+        return;
+    reinterpret_cast<ID3D11DeviceContext*>(cl->get_native())
+        ->CopyResource(g_effBefore.tex, reinterpret_cast<ID3D11Resource*>(color.handle));
+    g_effSnapped = g_presents;
+    static bool logged = false;
+    if (!logged) logged = true, Log("effect mask: scene colour copied before the effects (%ux%u)", cd.texture.width, cd.texture.height);
+}
+
 void UpscalerPresent() {
     RebuildScreenBuffers();  // outside g_mutex: the engine's callbacks create and destroy resources
     if (!g_fmtRecording) ApplyStartScale();
@@ -1278,6 +1504,8 @@ void UpscalerPresent() {
     }
     std::lock_guard<std::mutex> lock(g_mutex);
     g_post = Post{};
+    ++g_presents;
+    g_effPrevColor = 0;
     static bool looked = false;
     if (!looked) {
         looked = true;
@@ -1294,23 +1522,44 @@ void UpscalerPresent() {
     g_mipBias = scaled && g_cfg.textureDetail ? std::log2(scale) : 0.0f;
 }
 
+namespace {
+
+// Settings changed in the overlay: saved, logged, and (unless only sharpening changed, which runs
+// after the upscaler) the upscaler's history reset.
+void SaveFromOverlay(bool resetHistory) {
+    SaveSettings();
+    if (resetHistory) g_reset = true;
+    Log("settings: DLSS %s, model %d, jitter %s, flip %d/%d, motion jittered %d, colour HDR %d, effect mask %d, "
+        "DLSS sharpness %.2f, FSR sharpness %.2f, game exposure %d",
+        g_cfg.enabled ? "on" : "off", g_cfg.model, g_cfg.jitter ? "Halton" : "game's", g_cfg.flipX, g_cfg.flipY,
+        g_cfg.mvJittered, g_cfg.colorHdr, g_cfg.effectMask, g_cfg.dlssSharpness, g_cfg.fsrSharpness,
+        g_cfg.gameExposure);
+}
+
+}  // namespace
+
+// Main settings: Upscaling and Image sections.
 void UpscalerOverlay() {
     std::lock_guard<std::mutex> lock(g_mutex);
-    bool save = false;
-    save |= ImGui::Checkbox("Enabled (in place of the game's SMAA)", &g_cfg.enabled);
-    static const char* kTechs[] = {"Automatic (DLSS, else FSR)", "DLSS", "FSR"};
-    if (ImGui::Combo("Upscaler", &g_cfg.upscaler, kTechs, 3)) save = true;
+    bool save = false, saveQuiet = false;
+    const bool fsr = g_active == Tech::Fsr;
+
+    // Status line.
     if (!g_cfg.enabled)
-        ImGui::TextDisabled("Off: the game's SMAA T2x.");
+        ImGui::TextDisabled("Off: the game's own SMAA T2x is used.");
     else if (!g_error.empty())
         ImGui::TextColored(ImVec4(1, 0.6f, 0.3f, 1), "Not running: %s", g_error.c_str());
-    else if (g_active == Tech::Fsr)
-        ImGui::TextDisabled("%s: %s, %llu frames", bridge::VersionName().c_str(), bridge::Status().c_str(),
-                            static_cast<unsigned long long>(g_frames));
+    else if (fsr)
+        ImGui::TextDisabled("%s: %s", bridge::VersionName().c_str(), bridge::Status().c_str());
     else
-        ImGui::TextDisabled("%s, %llu frames", dlss::Status().c_str(), static_cast<unsigned long long>(g_frames));
-    if (g_active == Tech::Fsr && ImGui::SliderFloat("FSR sharpness", &g_cfg.fsrSharpness, 0.0f, 1.0f, "%.2f"))
-        save = true;
+        ImGui::TextDisabled("%s", dlss::Status().c_str());
+
+    ImGui::SeparatorText("Upscaling");
+    save |= ImGui::Checkbox("Enabled", &g_cfg.enabled);
+    ImGui::SetItemTooltip("DLSS or FSR in place of the game's SMAA T2x anti-aliasing.");
+    ImGui::BeginDisabled(!g_cfg.enabled);
+    static const char* kTechs[] = {"Automatic (DLSS, else FSR)", "DLSS", "FSR"};
+    save |= ImGui::Combo("Upscaler", &g_cfg.upscaler, kTechs, 3);
 
     static const char* kModes[] = {"DLAA (100%)", "Quality (67%)", "Balanced (58%)", "Performance (50%)",
                                    "Ultra Performance (33%)"};
@@ -1338,51 +1587,77 @@ void UpscalerOverlay() {
     else if (current < 0.999f)
         ImGui::TextDisabled("Rendering at %d x %d", g_renderW.load(), g_renderH.load());
 
-    static const char* kModels[] = {"Automatic", "J", "K", "L", "M"};
-    int m = g_cfg.model == dlss::kPresetAuto ? 0 : g_cfg.model - 9;
-    if (g_active != Tech::Fsr && ImGui::Combo("DLSS model", &m, kModels, 5)) {
-        g_cfg.model = m == 0 ? dlss::kPresetAuto : m + 9;
-        save = true;
+    ImGui::SeparatorText("Image");
+    if (!fsr) {
+        static const char* kModels[] = {"Automatic", "J", "K", "L", "M"};
+        int m = g_cfg.model == dlss::kPresetAuto ? 0 : g_cfg.model - 9;
+        if (ImGui::Combo("DLSS model", &m, kModels, 5)) {
+            g_cfg.model = m == 0 ? dlss::kPresetAuto : m + 9;
+            save = true;
+        }
+        ImGui::SetItemTooltip("Automatic picks K, L or M by render scale.\n"
+                              "The NVIDIA app's DLSS override, if set, wins over this.");
     }
+    // Applies live while dragging; saved once the drag ends.
+    ImGui::SliderFloat("Sharpness", fsr ? &g_cfg.fsrSharpness : &g_cfg.dlssSharpness, 0.0f, 1.0f, "%.2f");
+    saveQuiet |= ImGui::IsItemDeactivatedAfterEdit();
+    ImGui::SetItemTooltip(fsr ? "FSR's own sharpening. 0 = off." : "AMD's RCAS after DLSS (DLSS no longer sharpens). 0 = off.");
     if (current < 0.999f) {
         save |= ImGui::Checkbox("Texture detail", &g_cfg.textureDetail);
-        ImGui::SameLine();
-        size_t materials;
-        {
-            std::lock_guard<std::mutex> sl(g_samplerMutex);
-            materials = g_materialSamplers.size();
-        }
-        ImGui::TextDisabled("(mip bias %.2f; %zu material samplers, %llu swaps)", g_mipBias.load(), materials,
-                            static_cast<unsigned long long>(g_samplersSwapped.load()));
+        ImGui::SetItemTooltip("Sharper textures when upscaling (mip bias %.2f, as NVIDIA recommends).", g_mipBias.load());
     }
-    if (ImGui::CollapsingHeader("Advanced")) {
-        if (ImGui::Checkbox("Halton jitter (off: the game's two SMAA offsets)", &g_cfg.jitter)) {
-            g_reset = true;
-            save = true;
-        }
-        ImGui::TextDisabled("Jitter table: %s", g_tableStatus.c_str());
-        ImGui::TextDisabled("Render scale %.3f: size calls %s, live change %s%s", current, g_scaleStatus.c_str(),
-                            g_rebuildStatus.c_str(), g_startFull ? " (full-size start)" : "");
-        save |= ImGui::Checkbox("Flip jitter X", &g_cfg.flipX);
-        ImGui::SameLine();
-        save |= ImGui::Checkbox("Flip jitter Y", &g_cfg.flipY);
-        save |= ImGui::Checkbox("Motion vectors include the jitter", &g_cfg.mvJittered);
-        static const char* kHdr[] = {"Automatic", "Tonemapped", "HDR"};
-        int c = g_cfg.colorHdr + 1;
-        if (ImGui::Combo("Colour input", &c, kHdr, 3)) {
-            g_cfg.colorHdr = c - 1;
-            save = true;
-        }
-        ImGui::TextDisabled("last jitter %.3f, %.3f px; %llu failed frames", g_jitterX, g_jitterY,
-                            static_cast<unsigned long long>(g_failures));
+    save |= ImGui::Checkbox("Effect mask", &g_cfg.effectMask);
+    ImGui::SetItemTooltip("Shorter trails behind fire, smoke, particles, water and rain\n"
+                          "(they have no motion vectors).");
+    ImGui::EndDisabled();
+
+    if (save || saveQuiet) SaveFromOverlay(save);
+}
+
+// Testing switches and readouts (inside the overlay's Advanced section).
+void UpscalerOverlayAdvanced() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    bool save = false;
+    const float current = g_renderScale.load();
+
+    ImGui::SeparatorText("Testing");
+    if (g_active != Tech::Fsr) {
+        save |= ImGui::Checkbox("Use the game's exposure (DLSS)", &g_cfg.gameExposure);
+        ImGui::SetItemTooltip("Off: DLSS's own auto-exposure. On: DLSS is told the image is already exposed\n"
+                              "(the game applies its eye adaptation before the upscale).");
     }
-    if (save) {
-        SaveSettings();
-        g_reset = true;
-        Log("settings: DLSS %s, model %d, jitter %s, flip %d/%d, motion jittered %d, colour HDR %d",
-            g_cfg.enabled ? "on" : "off", g_cfg.model, g_cfg.jitter ? "Halton" : "game's", g_cfg.flipX, g_cfg.flipY,
-            g_cfg.mvJittered, g_cfg.colorHdr);
+    ImGui::BeginDisabled(!g_cfg.effectMask);
+    ImGui::Checkbox("Show the effect mask", &g_effView);
+    ImGui::SetItemTooltip("The picture is replaced by the mask: red where effects were drawn.");
+    ImGui::EndDisabled();
+    if (ImGui::Checkbox("Halton jitter", &g_cfg.jitter)) save = true;
+    ImGui::SetItemTooltip("Off: the game's two SMAA offsets (softer image).");
+    save |= ImGui::Checkbox("Flip jitter X", &g_cfg.flipX);
+    ImGui::SameLine();
+    save |= ImGui::Checkbox("Flip jitter Y", &g_cfg.flipY);
+    save |= ImGui::Checkbox("Motion vectors include the jitter", &g_cfg.mvJittered);
+    static const char* kHdr[] = {"Automatic", "Tonemapped", "HDR"};
+    int c = g_cfg.colorHdr + 1;
+    if (ImGui::Combo("Colour input", &c, kHdr, 3)) {
+        g_cfg.colorHdr = c - 1;
+        save = true;
     }
+
+    ImGui::SeparatorText("Status");
+    ImGui::TextDisabled("%llu frames upscaled, %llu failed", static_cast<unsigned long long>(g_frames),
+                        static_cast<unsigned long long>(g_failures));
+    ImGui::TextDisabled("Effect mask: %llu frames with, %llu without", static_cast<unsigned long long>(g_effFrames),
+                        static_cast<unsigned long long>(g_effMissed));
+    {
+        std::lock_guard<std::mutex> sl(g_samplerMutex);
+        ImGui::TextDisabled("Texture detail: mip bias %.2f, %zu material samplers, %llu swaps", g_mipBias.load(),
+                            g_materialSamplers.size(), static_cast<unsigned long long>(g_samplersSwapped.load()));
+    }
+    ImGui::TextDisabled("Jitter table: %s; last jitter %.3f, %.3f px", g_tableStatus.c_str(), g_jitterX, g_jitterY);
+    ImGui::TextDisabled("Render scale %.3f: size calls %s, live change %s%s", current, g_scaleStatus.c_str(),
+                        g_rebuildStatus.c_str(), g_startFull ? " (full-size start)" : "");
+
+    if (save) SaveFromOverlay(true);
 }
 
 }  // namespace rd
