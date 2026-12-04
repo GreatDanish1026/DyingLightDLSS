@@ -1,4 +1,4 @@
-# DyingLightDLSS 1.0.0
+# DyingLightDLSS 1.0.1
 
 ReShade add-on for **Dying Light** (the 2015 game, PC, DirectX 11) that replaces the game's
 temporal SMAA (SMAA T2x) with **NVIDIA DLSS** or **AMD FSR 3.1 / FSR 4**, for native anti-aliasing
@@ -97,4 +97,8 @@ MIT (LICENSE). Third-party licences in `DyingLightDLSS-licenses` and THIRD_PARTY
 
 ## Changes
 
+- **1.0.1**: Fixed blinking sun shadows (and lit areas) with the Halton jitter on. The add-on
+  changed the jitter at any moment, so parts of a frame could get one position and the rest the
+  next; it now writes only the jitter of the frame the game will draw next, as the game's own
+  two-entry table works. The camera's frustum corners now carry the jitter too.
 - **1.0.0**: first release.

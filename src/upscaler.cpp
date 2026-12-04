@@ -101,6 +101,8 @@ constexpr uintptr_t kRvaJitterTable = 0xa14c90;
 const float kGameTable[4] = {0.25f, -0.25f, -0.25f, 0.25f};
 
 float* g_table = nullptr;  // null: unknown build, the game's jitter stays
+uintptr_t g_jitterEngineBase = 0;
+void HookCameraUpdate(uintptr_t base);
 std::string g_tableStatus = "not checked";
 
 void FindJitterTable() {
@@ -124,8 +126,88 @@ void FindJitterTable() {
         return;
     }
     g_table = t;
+    g_jitterEngineBase = base;
     g_tableStatus = "found";
     Log("SMAA jitter table at engine+0x%llx", static_cast<unsigned long long>(kRvaJitterTable));
+    HookCameraUpdate(base);
+}
+
+// ---------------------------------------------------------------- jitter in the camera frustum
+//
+// The camera update (engine+0x7643d0, rcx = camera, dl = flag) builds the projection at camera+0x70
+// from the near-plane window (+0x150 left, +0x154 right, +0x158 bottom, +0x15c top), then adds the
+// jitter (+0x174 x, +0x178 y, in NDC) to the finished projection, and then works out view*proj and
+// the frustum corners (+0x180..+0x1d8) from the window without the jitter, so anything built from the
+// corners disagrees with the jittered depth buffer by that frame's jitter. While the add-on's jitter
+// is on, the jitter goes into the window instead (x_ndc += jx is the window shifted by -jx*(r-l)/2):
+// the projection comes out the same (checked: P02/P12 unchanged) and the corners agree with it.
+// (The sun shadow mask, checked in a capture, then rebuilds positions with exactly the scene's jitter.)
+void* AllocNear(uintptr_t base);
+constexpr uintptr_t kRvaCamUpdate = 0x7643d0;
+const uint8_t kCamUpdateHead[7] = {0x48, 0x81, 0xec, 0x88, 0x00, 0x00, 0x00};  // sub rsp, 0x88
+using CamUpdateFn = uint64_t(__fastcall*)(uint8_t*, uint64_t);
+CamUpdateFn g_camUpdate = nullptr;  // trampoline
+bool g_tableWritten = false;        // the jitter table holds the add-on's Halton offsets
+int g_camLogs = 0;
+
+uint64_t __fastcall CamUpdate(uint8_t* cam, uint64_t flag) {
+    if (!g_tableWritten) return g_camUpdate(cam, flag);
+    auto* w = reinterpret_cast<float*>(cam + 0x150);  // l r b t
+    auto* j = reinterpret_cast<float*>(cam + 0x174);  // jx jy
+    const float jx = j[0], jy = j[1];
+    if (jx == 0.0f && jy == 0.0f) return g_camUpdate(cam, flag);
+    // Orthographic cameras (the sun's shadow cascades) use the same field for their own texel
+    // snapping, not the screen jitter: left exactly as the engine builds them.
+    if (cam[0x229]) return g_camUpdate(cam, flag);
+    const float saved[4] = {w[0], w[1], w[2], w[3]};
+    const float dx = -jx * (w[1] - w[0]) * 0.5f, dy = -jy * (w[3] - w[2]) * 0.5f;
+    w[0] += dx, w[1] += dx, w[2] += dy, w[3] += dy;
+    j[0] = j[1] = 0.0f;
+    const uint64_t r = g_camUpdate(cam, flag);
+    memcpy(w, saved, sizeof(saved));
+    j[0] = jx, j[1] = jy;
+    if (g_camLogs < 3) {
+        ++g_camLogs;
+        const auto* p = reinterpret_cast<const float*>(cam + 0x70);
+        Log("camera update: jitter %.9g %.9g put in the frustum window, projection P02 %.9g P12 %.9g", jx, jy, p[2], p[6]);
+    }
+    return r;
+}
+
+void HookCameraUpdate(uintptr_t base) {
+    auto* site = reinterpret_cast<uint8_t*>(base + kRvaCamUpdate);
+    if (memcmp(site, kCamUpdateHead, sizeof(kCamUpdateHead)) != 0) {
+        Log("camera update: unexpected engine code, not hooked");
+        return;
+    }
+    auto* stub = static_cast<uint8_t*>(AllocNear(base));
+    if (!stub) {
+        Log("camera update: no memory near the engine, not hooked");
+        return;
+    }
+    // stub: mov rax, CamUpdate; jmp rax
+    stub[0] = 0x48, stub[1] = 0xb8;
+    const auto target = reinterpret_cast<uintptr_t>(&CamUpdate);
+    memcpy(stub + 2, &target, 8);
+    stub[10] = 0xff, stub[11] = 0xe0;
+    // trampoline at +0x20: sub rsp, 0x88; jmp [rip+0] -> engine+0x7643d7
+    uint8_t* tr = stub + 0x20;
+    memcpy(tr, kCamUpdateHead, 7);
+    tr[7] = 0xff, tr[8] = 0x25;
+    memset(tr + 9, 0, 4);
+    const uintptr_t back = reinterpret_cast<uintptr_t>(site) + 7;
+    memcpy(tr + 13, &back, 8);
+    DWORD old = 0;
+    VirtualProtect(stub, 0x1000, PAGE_EXECUTE_READ, &old);
+    g_camUpdate = reinterpret_cast<CamUpdateFn>(tr);
+    uint8_t code[7] = {0xe9, 0, 0, 0, 0, 0x90, 0x90};
+    const int32_t rel = static_cast<int32_t>(reinterpret_cast<intptr_t>(stub) - reinterpret_cast<intptr_t>(site + 5));
+    memcpy(code + 1, &rel, 4);
+    VirtualProtect(site, 7, PAGE_EXECUTE_READWRITE, &old);
+    memcpy(site, code, 7);
+    VirtualProtect(site, 7, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), site, 7);
+    Log("camera update: hooked (jitter goes into the frustum window)");
 }
 
 // ---------------------------------------------------------------- render scale (experimental)
@@ -472,8 +554,6 @@ int JitterPhases() {
     const float s = g_scalePatched ? g_renderScale.load() : 1.0f;
     return (std::min)(72, (std::max)(16, static_cast<int>(std::ceil(8.0f / (s * s)))));
 }
-int g_jitterIndex = 0;
-bool g_tableWritten = false;
 
 // The scene's offset in pixels (x right, y down) for jitter index i.
 void SceneOffset(int i, float* x, float* y) {
@@ -482,18 +562,60 @@ void SceneOffset(int i, float* x, float* y) {
     *y = Halton(k, 3) - 0.5f;
 }
 
+// The engine's frame counter (renderer = *(engine+0xa40220), vtable +0x218), INT_MIN if unknown.
+int g_lastFrame = INT_MIN, g_tableLogs = 0;
+int g_jitterIndex = 0;  // the add-on's latest Halton index
+int EngineFrame() {
+    if (!g_jitterEngineBase) return INT_MIN;
+    __try {
+        void* r = *reinterpret_cast<void**>(g_jitterEngineBase + 0xa40220);
+        if (!r) return INT_MIN;
+        using Fn = int(__fastcall*)(void*);
+        return (*reinterpret_cast<Fn**>(r))[0x218 / 8](r);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return INT_MIN;
+    }
+}
+
 void WriteTable(bool ours) {
     if (!g_table) return;
     if (!ours) {
         if (g_tableWritten) memcpy(g_table, kGameTable, sizeof(kGameTable));
         g_tableWritten = false;
+        g_lastFrame = INT_MIN;
         return;
     }
+    // The engine picks entry [frame & 1] (frame = renderer vtable +0x218) each time it updates a
+    // camera or sets the shaders' v_smaa_offset, several times per frame, on its own thread. So only
+    // the entry for the next frame is written; the one the current frame reads stays put. (Writing
+    // both at each present changed the offset in the middle of a frame: some passes got the new one,
+    // others the old, and lit areas blinked.)
+    const int frame = EngineFrame();
+    if (frame == INT_MIN) {  // counter unknown: both entries, as before
+        float dx, dy;
+        SceneOffset(++g_jitterIndex, &dx, &dy);
+        g_table[0] = g_table[2] = -dx;
+        g_table[1] = g_table[3] = dy;
+        g_tableWritten = true;
+        return;
+    }
+    if (g_tableWritten && frame == g_lastFrame) return;
+    const int next = (frame + 1) & 1;
     float dx, dy;
+    if (!g_tableWritten) {  // first write: the current entry too
+        SceneOffset(++g_jitterIndex, &dx, &dy);
+        g_table[(frame & 1) * 2] = -dx;
+        g_table[(frame & 1) * 2 + 1] = dy;
+    }
     SceneOffset(++g_jitterIndex, &dx, &dy);
     // table (tx, ty) -> P02 = 2 tx / w, P12 = 2 ty / h -> scene moves by (-tx, +ty) pixels
-    g_table[0] = g_table[2] = -dx;
-    g_table[1] = g_table[3] = dy;
+    g_table[next * 2] = -dx;
+    g_table[next * 2 + 1] = dy;
+    if (g_tableLogs < 6) {
+        ++g_tableLogs;
+        Log("jitter table: engine frame %d, entry %d = %.4f %.4f", frame, next, -dx, dy);
+    }
+    g_lastFrame = frame;
     g_tableWritten = true;
 }
 

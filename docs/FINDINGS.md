@@ -61,8 +61,8 @@ Engine variables (registry from DyingLightTweaks): `f_smaa_tx2_on` 1, `f_pp_smaa
 - Resolve pass ps417d6be2 is skipped: its t1 (pre-AA colour, rgba16f with RenoDX) goes to DLSS or
   FSR with the velocity G-buffer target (scale (-w, -h)) and depth, and the result is written where
   the resolve would have put it. The SMAA edge / weights / blend passes still run (cheap).
-- Jitter: the add-on writes the frame's Halton offset into both entries of the SMAA jitter table
-  (engine+0xa14c90) every present; ceil(8 / scale^2) phases, 16..72.
+- Jitter: the add-on writes Halton offsets into the SMAA jitter table (engine+0xa14c90);
+  ceil(8 / scale^2) phases, 16..72. (1.0.0 wrote both entries every present; see 1.0.1.)
 - Mip bias log2(scale) for the game's material samplers, swapped in at push_descriptors.
 
 ### Render scale
@@ -108,6 +108,33 @@ Engine variables (registry from DyingLightTweaks): `f_smaa_tx2_on` 1, `f_pp_smaa
   that aren't Direct3D 11: the release reported a destroyed device from inside a draw, and the
   add-on shut itself down there (0.4.8 crash). A Direct3D 12 device still alive at exit crashed in
   the NVIDIA driver (0.4.7).
+
+## 1.0.1: blinking sun shadows with the Halton jitter
+
+- Symptom: sun-lit / shadowed areas blinked with Halton on, standing still or moving, with DLSS and
+  with FSR; never with the game's two offsets. Two Halton positions or a quarter of the jitter size
+  still blinked; one position (a constant offset) didn't.
+- Cause: the engine reads entry [frame & 1] of the table (frame = renderer `*(engine+0xa40220)`
+  vfunc +0x218) on its own thread, several times per frame: every camera update (engine+0x7a5a30
+  -> camera +0x174/+0x178, then camera update engine+0x7643d0) and the shaders' `v_smaa_offset` /
+  `i_smaa_index` (engine+0x75e070). Writing both entries at present changed the offset in the middle
+  of a frame. Fix: write only entry [(frame + 1) & 1] once per engine frame (the first write also
+  fills the current one), like the game's fixed table; fallback to both entries if the counter
+  can't be read.
+- Ruled out on the way (all measured): the shadow cascades and lookup matrices are bit-identical
+  frame to frame; the sun shadow mask (Scene("shd"): stencil passes, then one 36-index box per
+  cascade, ps458ed76d / ps50ad8ce0 / ps6f2a3df5 / ps3eaf364d with vs2dbea2bb, cb2[9] = pixel -> view
+  ray, cb2[8] = depth -> linear, cb2[18..20] = view -> shadow, 4x4 comparison PCF; then cloud
+  shadows ps681ed03b) rebuilds positions with exactly the scene's jitter, which is also what DLSS
+  gets; PCSS (NVShadows / ShadowLib command 0x33, only with PCSS on), HBAO+, the DLEiF mod.
+- Orthographic cameras (camera +0x229, the 4 sun cascades) use camera +0x174/+0x178 for their own
+  texel snapping (different per cascade): leave them alone.
+- The camera update builds the projection from the near-plane window (+0x150 l, +0x154 r, +0x158 b,
+  +0x15c t, +0x160 n, +0x164 f), adds the jitter to the finished matrix (engine+0x6721a0), then
+  tail-calls engine+0x764270 for view*proj (+0xb0) and the frustum corners (+0x180..+0x1d8) from the
+  unjittered window. 1.0.1 hooks it (5-byte jmp over `sub rsp, 0x88`) and, for perspective cameras
+  while Halton is on, moves the window by -j*(size)/2 instead, so the corners carry the jitter; the
+  projection comes out the same.
 
 ### Seen once, not the add-on
 
